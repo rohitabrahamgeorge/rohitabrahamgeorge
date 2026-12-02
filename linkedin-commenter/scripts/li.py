@@ -42,18 +42,44 @@ def human_pause(lo=0.8, hi=2.2):
     time.sleep(random.uniform(lo, hi))
 
 
-def open_ctx(pw, headless=None):
+# Lighter Chrome: no extensions, sync or background work. Do NOT cap the JS heap or the renderer count:
+# a 384 MB heap cap crashed LinkedIn's activity page ("Target crashed").
+LOW_MEM_ARGS = [
+    "--disable-extensions",
+    "--disable-sync",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--no-first-run",
+    "--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication",
+]
+
+
+def _block_heavy(route):
+    # Images, video and fonts are not needed to read or post text comments, and they are
+    # the biggest memory and CPU cost on a LinkedIn feed (autoplaying video especially).
+    if route.request.resource_type in ("image", "media", "font"):
+        route.abort()
+    else:
+        route.continue_()
+
+
+def open_ctx(pw, headless=None, light=True):
     PROFILE.mkdir(parents=True, exist_ok=True)
     kw = dict(
         user_data_dir=str(PROFILE),
         headless=HEADLESS if headless is None else headless,
-        viewport={"width": 1366, "height": 900},
+        viewport={"width": 1100, "height": 800},
         locale="en-US",
     )
+    if light:
+        kw["args"] = LOW_MEM_ARGS
     try:  # prefer the real Google Chrome if installed
-        return pw.chromium.launch_persistent_context(channel="chrome", **kw)
+        ctx = pw.chromium.launch_persistent_context(channel="chrome", **kw)
     except Exception:
-        return pw.chromium.launch_persistent_context(**kw)
+        ctx = pw.chromium.launch_persistent_context(**kw)
+    if light:
+        ctx.route("**/*", _block_heavy)
+    return ctx
 
 
 def page_of(ctx):
@@ -86,7 +112,7 @@ def scroll(p, times=3):
 # ---------------------------------------------------------------- commands
 
 def cmd_login(pw, _args):
-    ctx = open_ctx(pw, headless=False)
+    ctx = open_ctx(pw, headless=False, light=False)
     p = page_of(ctx)
     p.goto("https://www.linkedin.com/login")
     print("Log in to LinkedIn in the opened window (complete any 2FA). Waiting up to 5 minutes...",
@@ -344,8 +370,13 @@ def cmd_comment(pw, args):
         return out(res)
     btn.click()
     human_pause(3, 5)
-    snippet = text[:60]
-    posted = snippet.split("\n")[0][:40] in p.inner_text("body")
+    snippet = text[:60].split("\n")[0][:40]
+    posted = False
+    for _ in range(8):  # the new comment can take a while to finish rendering
+        if snippet in p.inner_text("body"):
+            posted = True
+            break
+        time.sleep(2)
     res = {"ok": posted, "post_url": post_url, "verified_on_page": posted}
     if not posted:
         res["screenshot"] = shot(p, "unverified")
@@ -353,8 +384,25 @@ def cmd_comment(pw, args):
     out(res)
 
 
+def cmd_verify(pw, args):
+    """Reload a post and check whether the comment text in FILE is on the page (no typing)."""
+    post_url, text_file = args[0], args[1]
+    snippet = Path(text_file).read_text(encoding="utf-8").strip()[:60].split("\n")[0][:40]
+    ctx = open_ctx(pw)
+    p = page_of(ctx)
+    p.goto(post_url, wait_until="domcontentloaded")
+    human_pause(5, 7)
+    scroll(p, 2)
+    found = snippet in p.inner_text("body")
+    res = {"found": found, "post_url": post_url}
+    if not found:
+        res["screenshot"] = shot(p, "verify-missing")
+    ctx.close()
+    out(res)
+
+
 CMDS = {"login": cmd_login, "check": cmd_check, "resolve": cmd_resolve, "profile": cmd_profile,
-        "latest": cmd_latest, "comment": cmd_comment}
+        "latest": cmd_latest, "comment": cmd_comment, "verify": cmd_verify}
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in CMDS:
